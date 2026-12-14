@@ -174,13 +174,12 @@ def halka_ortalama(gri, cx, cy, r1, r2):
     return float(gri[(d2 >= r1 * r1) & (d2 <= r2 * r2)].mean())
 
 
-def bos_esigi(ortalamalar):
-    """cep parlakliklarini siralayip en buyuk boslugun ortasini esik alir.
-    Bos cep koyu, parca takili cep acik; aradaki bosluk 30'dan kucukse bos cep yok kabul edilir."""
-    v = sorted(ortalamalar)
-    farklar = [v[i + 1] - v[i] for i in range(len(v) - 1)]
-    i = int(np.argmax(farklar))
-    return (v[i] + v[i + 1]) / 2 if farklar[i] >= 30 else None
+def bos_mu(gri, cx, cy):
+    """Bos cep koyu, parca takili cep acik. Mutlak parlaklik fikstur_B'de ise yaramaz: vinyet koselerdeki
+    dolu cepleri ortadaki bos ceplerden daha koyu yapiyor. Bu yuzden cebin ortalamasi cevresindeki fikstur
+    plakasinin ortalamasina bolunur; isik ikisini ayni oranda degistirdigi icin oran isiktan bagimsizdir.
+    Bos cepte oran yaklasik 0.5, dolu cepte 1'in uzerinde; 0.75 aradaki sinir."""
+    return disk_ortalama(gri, cx, cy, 25) / halka_ortalama(gri, cx, cy, 42, 52) < 0.75
 
 
 def delik_var(gri, cx, cy):
@@ -210,19 +209,16 @@ def en_iyi_aci(gri, sablon, cx, cy, yaricap=50):
 
 def cep_durumlari(gri, sablon, cepler, esik):
     """1) TM_CCOEFF_NORMED + esik + NMSBoxes ile butun parcalar bulunur.
-    2) Her cep: koyuysa bos. Yakininda tespit varsa ve dondurmek skoru belirgin artirmiyorsa
+    2) Her cep: cevresindeki plakaya gore koyuysa bos. Yakininda tespit varsa ve dondurmek skoru belirgin artirmiyorsa
        parca dogru yonlu; ortasinda delik yoksa kusurlu. Tespit yoksa dondurulmus sablonla aranir:
        esigi gecen bir aci varsa ters/egik, yoksa kusurlu."""
     th, tw = sablon.shape
     skor = cv2.matchTemplate(gri, sablon, cv2.TM_CCOEFF_NORMED)
     tespitler = nms(yerel_tepeler(skor, esik), esik, tw, th)
-    ortalamalar = [disk_ortalama(gri, c["merkez_xy"][0], c["merkez_xy"][1], 25) for c in cepler]
-    bos_sinir = bos_esigi(ortalamalar)
-
     sonuclar = []
-    for cep, ort in zip(cepler, ortalamalar):
+    for cep in cepler:
         cx, cy = cep["merkez_xy"]
-        if bos_sinir is not None and ort < bos_sinir:
+        if bos_mu(gri, cx, cy):
             sonuclar.append({"durum": "bos", "aci": None})
             continue
         yakin = [t for t in tespitler if math.hypot(t[0] - cx, t[1] - cy) <= 15]
@@ -332,9 +328,11 @@ def my_ncc(img, tpl):
 
 
 def en_iyi_k(skor, k, tw, th):
-    """skor haritasindaki birbiriyle cakismayan en iyi k tepe (merkez koordinatlari)"""
-    adaylar = yerel_tepeler(skor, float(skor.min()))
-    secilen = nms(adaylar, float(skor.min()), tw, th)
+    """skor haritasindaki birbiriyle cakismayan en iyi k tepe (merkez koordinatlari).
+    NMSBoxes eksi skor kabul etmedigi icin skor once 0-1 araligina olceklenir; siralama degismez."""
+    skor = ((skor - skor.min()) / (skor.max() - skor.min() + 1e-12)).astype(np.float32)
+    adaylar = yerel_tepeler(skor, 0.0)
+    secilen = nms(adaylar, 0.0, tw, th)
     secilen.sort(key=lambda a: -a[2])
     return secilen[:k]
 
@@ -506,12 +504,12 @@ def madde4_5():
     for ad in ("kolay", "zor"):
         video = f"konveyor_{ad}.mp4"
         dogru = json_oku(f"konveyor_{ad}_dogru_cevap.json")
-        kareler, _ = kare_adaylari(video, sablon)
+        kareler, en_yuksek = kare_adaylari(video, sablon)
         tablo = []
         for esik in ESIKLER:
             gecisler, cizim = say(kareler, esik, tw, th)
             tablo.append((esik, gecisler, cizim, degerlendir(gecisler, dogru)))
-        tablolar[ad] = (tablo, dogru, kareler)
+        tablolar[ad] = (tablo, dogru, en_yuksek)
 
         # cikti videosu icin en az hata yapan esik
         esik, gecisler, cizim, s = min(tablo, key=lambda r: (hata(r[3]), abs(r[0] - 0.7)))
@@ -546,21 +544,47 @@ def madde4_5():
         f"**{max(yanlis) if yanlis else 'bu aralıkta yanlış sayım yok'}**")
     yaz()
 
-    # fikstur sablonu videoda
+    # fikstur sablonu videoda: iki sablon iki videoda ayni eslestirme + takip + sayimla, genis bir esik araliginda
     sablon_f = oku_gri("sablon_parca.png")
     fth, ftw = sablon_f.shape
-    _, en_yuksek_konveyor = kare_adaylari("konveyor_kolay.mp4", sablon)
-    kareler_f, en_yuksek_f = kare_adaylari("konveyor_kolay.mp4", sablon_f)
-    kolay_tablo, kolay_dogru, _ = tablolar["kolay"]
-    esik = min(kolay_tablo, key=lambda r: (hata(r[3]), abs(r[0] - 0.7)))[0]
-    gecisler_f, _ = say(kareler_f, esik, ftw, fth)
-    yaz("Fikstür şablonu (`sablon_parca.png`) konveyor_kolay.mp4 üzerinde:")
+    f_esikler = [round(e, 2) for e in np.arange(0.4, 0.951, 0.05)]
+    yaz("Fikstür şablonu (`sablon_parca.png`) ile videodan kırpılmış şablon (`sablon_konveyor.png`) aynı sayım "
+        "yöntemiyle iki videoda karşılaştırıldı. Hücrelerde: sayılan / doğru cevap; parantez içinde hata "
+        "(k = kaçırılan hedef, y = yanlışlıkla sayılan kare pul veya somun, f = fazla sayım). ✓ = hatasız.")
     yaz()
-    yaz("| Şablon | Videodaki en yüksek skor | Sayım (eşik " + str(esik) + ") | Doğru cevap |")
-    yaz("|---|---|---|---|")
-    yaz(f"| sablon_konveyor.png (sahneden kırpılmış) | {en_yuksek_konveyor:.3f} | "
-        f"{len(kolay_tablo[ESIKLER.index(esik)][1])} | {kolay_dogru['cizgiyi_gecen_hedef_parca']} |")
-    yaz(f"| sablon_parca.png (fikstürden) | {en_yuksek_f:.3f} | {len(gecisler_f)} | {kolay_dogru['cizgiyi_gecen_hedef_parca']} |")
+    sonuc = {}
+    for ad in ("kolay", "zor"):
+        dogru = json_oku(f"konveyor_{ad}_dogru_cevap.json")
+        for s_ad, sab in (("konveyor", sablon), ("fikstur", sablon_f)):
+            sh, sw = sab.shape
+            kareler, en_yuksek = kare_adaylari(f"konveyor_{ad}.mp4", sab, min(f_esikler))
+            satirlar = []
+            for esik in f_esikler:
+                gecisler, _ = say(kareler, esik, sw, sh)
+                satirlar.append((len(gecisler), degerlendir(gecisler, dogru)))
+            sonuc[(ad, s_ad)] = (en_yuksek, satirlar, dogru["cizgiyi_gecen_hedef_parca"])
+
+    sutunlar = [(ad, s_ad) for ad in ("kolay", "zor") for s_ad in ("konveyor", "fikstur")]
+    yaz("| Eşik | " + " | ".join(f"{ad}, {s_ad} şablonu" for ad, s_ad in sutunlar) + " |")
+    yaz("|---|" + "---|" * len(sutunlar))
+    for i, esik in enumerate(f_esikler):
+        hucreler = []
+        for anahtar in sutunlar:
+            _, satirlar, n = sonuc[anahtar]
+            sayi, s = satirlar[i]
+            hatalar = [f"{s['kacirilan']}k" if s["kacirilan"] else "",
+                       f"{s['square'] + s['hex']}y" if s["square"] + s["hex"] else "",
+                       f"{s['fazla']}f" if s["fazla"] else ""]
+            hatalar = " ".join(h for h in hatalar if h)
+            hucreler.append(f"{sayi} / {n} " + (f"({hatalar})" if hatalar else "✓"))
+        yaz(f"| {esik} | " + " | ".join(hucreler) + " |")
+    yaz()
+    yaz("| Video, şablon | Videodaki en yüksek skor | Hatasız sayım yapan eşikler |")
+    yaz("|---|---|---|")
+    for anahtar in sutunlar:
+        en_yuksek, satirlar, _ = sonuc[anahtar]
+        iyi = [str(e) for e, (_, s) in zip(f_esikler, satirlar) if hata(s) == 0]
+        yaz(f"| {anahtar[0]}, {anahtar[1]} şablonu | {en_yuksek:.3f} | {', '.join(iyi) if iyi else 'yok'} |")
     yaz()
 
 
